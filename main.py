@@ -1,212 +1,188 @@
-import os
-import pandas as pd
-
-import time
-import numpy as np
-import math
-import matplotlib.pyplot as plt
-
+# QLSTM.py
 import torch
-from torch.utils.data import DataLoader
 from torch import nn
-
-from datetime import datetime
-from sklearn.metrics import mean_squared_error
-
-from QLSTM import SequenceDataset, QShallowRegressionLSTM
-
-# method for training model with Pytorch DataLoader obj, the model, specific loss function, specific model optimizer
-def train_model(data_loader, model, loss_function, optimizer):
-    num_batches = len(data_loader) # calculate number of batches
-    total_loss = 0 # initialize loss value
-    model.train() # puts model into training mode
-
-    for X, y in data_loader: # X is batch of inputs, and y is target output
-        output = model(X) # passes in X to model and gets predictions for output
-        loss = loss_function(output, y) # calculates loss between predictions and y according to inputted loss function e.g. RMSE
-
-        optimizer.zero_grad() # resets gradient to avoid incorrect gradients from past iterations
-        loss.backward() # uses back propogation to compute gradient of the loss with respect to model's parameters
-        optimizer.step() # updates the paramters according to the inputted optimizer e.g. gradient descent
-
-        total_loss += loss.item() # adds iteration loss to total loss
-
-    avg_loss = total_loss / num_batches # calculate average loss 
-    print(f"Train loss: {avg_loss}") # print average loss
-    return avg_loss # return average loss
+import pennylane as qml
+from pennylane import numpy as np
+from pennylane_qiskit import AerDevice, IBMQDevice
 
 
-# 
-def test_model(data_loader, model, loss_function):
-    num_batches = len(data_loader)
-    total_loss = 0
+# ==========================================
+#  Dataset for sequence input
+# ==========================================
+class SequenceDataset(torch.utils.data.Dataset):
+    def __init__(self, dataframe, target, features, sequence_length=5):
+        self.features = features
+        self.target = target
+        self.sequence_length = sequence_length
+        self.y = torch.tensor(dataframe[self.target].values).float()
+        self.X = torch.tensor(dataframe[self.features].values).float()
 
-    model.eval()
-    with torch.no_grad():
-        for X, y in data_loader:
-            output = model(X)
-            total_loss += loss_function(output, y).item()
+    def __len__(self):
+        return self.X.shape[0]
 
-    avg_loss = total_loss / num_batches
-    print(f"Test loss: {avg_loss}")
-    return avg_loss
-
-
-def predict(data_loader, model):
-    """Just like `test_loop` function but keep track of the outputs instead of the loss
-    function.
-    """
-    output = torch.tensor([])
-    model.eval()
-    with torch.no_grad():
-        for X, _ in data_loader:
-            y_star = model(X)
-            output = torch.cat((output, y_star), 0)
-
-    return output
+    def __getitem__(self, i):
+        if i >= self.sequence_length - 1:
+            i_start = i - self.sequence_length + 1
+            x = self.X[i_start:(i + 1), :]
+        else:
+            padding = self.X[0].repeat(self.sequence_length - i - 1, 1)
+            x = self.X[0:(i + 1), :]
+            x = torch.cat((padding, x), 0)
+        return x, self.y[i]
 
 
-def main():
-    columns = ["Close"] # name of the column we want, closing stock means the last price it was that day (4pm)
-    df = pd.read_csv("./AAPL_2022-01-01_2023-01-01.csv") # get the Date, Open, High, Low, Close, and Volume columns for AAPL
+# ==========================================
+# Classical LSTM model
+# ==========================================
+class ShallowRegressionLSTM(nn.Module):
+    def __init__(self, num_sensors, hidden_units, num_layers=1):
+        super().__init__()
+        self.num_sensors = num_sensors
+        self.hidden_units = hidden_units
+        self.num_layers = num_layers
 
-    data = df.filter(columns) # only get the close column of data
-    dataset = data.values # convert to a numpy array
-
-    # Splitting the data into train and test
-    size = int(len(df) * 0.7) # finds integer closest to 70% of the data length
-    df_train = dataset[:size].copy() # slice first 70% of data for training
-    df_test = dataset[size:].copy() # slice last 30% of data for testing
-
-    # Select the features
-    df_train = pd.DataFrame(df_train, columns=columns) # turns train data back into pandas DataFrame
-    df_test = pd.DataFrame(df_test, columns=columns) # turns test data back into pandas DataFrame
-
-    features = df_train.columns # stores column name "Close"
-    target = 'Close' # states target column is the Close column
-
-    # Normalizing the data
-    target_mean = df_train.mean() # calculate mean of the data
-    target_stdev = df_train.std() # calculate standard deviation
-
-    for c in df_train.columns: # normalize each training column, just 70% of Close column
-        mean = df_train[c].mean() # calculate mean of the column data
-        stdev = df_train[c].std() # calculate standard deviation of the column data
-        df_train[c] = (df_train[c] - mean) / stdev # formula to normalize each point
-
-    for c in df_test.columns: # normalize each testing column, just 30% of Close column
-        mean = df_test[c].mean() # calculate mean of the column data
-        stdev = df_test[c].std() # calculate standard deviation of the column data
-        df_test[c] = (df_test[c] - mean) / stdev # formula to normalize each point
-    # the formula for normalization forces the new mean = 0 and the new standard deviation is 1 for each column
-
-    torch.manual_seed(101)
-
-    batch_size = 1
-    sequence_length = 3
-
-    train_dataset = SequenceDataset(
-        df_train, target=target, features=features, sequence_length=sequence_length
-    )
-    test_dataset = SequenceDataset(
-        df_test, target=target, features=features, sequence_length=sequence_length
-    )
-
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
-
-    X, y = next(iter(train_loader))
-
-    learning_rate = 0.01
-    num_hidden_units = 16
-
-    results = ""
-
-    os.makedirs("results", exist_ok=True)
-
-    for qubit in range(14, 21):
-        quantumModel = QShallowRegressionLSTM(
-            num_sensors=len(features),
-            hidden_units=num_hidden_units,
-            n_qubits=qubit,
-            n_qlayers=1,
+        self.lstm = nn.LSTM(
+            input_size=num_sensors,
+            hidden_size=hidden_units,
+            batch_first=True,
+            num_layers=num_layers,
         )
-        loss_function = nn.MSELoss()
-        optimizer = torch.optim.Adam(quantumModel.parameters(), lr=learning_rate)
+        self.linear = nn.Linear(hidden_units, 1)
 
-        quantum_loss_train = []
-        quantum_loss_test = []
-
-        test_loss = test_model(test_loader, quantumModel, loss_function)
-
-        num_epochs = 50
-
-        start = time.time()
-
-        for ix_epoch in range(num_epochs):
-            print(f"Epoch {ix_epoch}\n---------")
-            train_loss = train_model(
-                train_loader, quantumModel, loss_function, optimizer=optimizer
-            )
-            test_loss = test_model(test_loader, quantumModel, loss_function)
-            epochs_end = time.time()
-            print(f"Epoch time: {epochs_end - start}")
-            quantum_loss_train.append(train_loss)
-            quantum_loss_test.append(test_loss)
-
-        end = time.time()
-
-        # Save quantum loss train and test to a file
-        with open(f"results/quantum_loss_qubits_{qubit}.csv", "w") as f:
-            f.write("train_loss,test_loss\n")
-            for i in range(num_epochs):
-                f.write(f"{quantum_loss_train[i]},{quantum_loss_test[i]}\n")
-
-        # Save the model
-        torch.save(quantumModel.state_dict(), f"results/model_qubits_{qubit}.pt")
-
-        quantumModel.eval()
-        with torch.no_grad():
-            train_eval_loader = DataLoader(
-                train_dataset, batch_size=batch_size, shuffle=False
-            )
-            test_eval_loader = DataLoader(
-                test_dataset, batch_size=batch_size, shuffle=False
-            )
-
-            ystar_col = "Model Forecast"
-            df_train[ystar_col] = predict(train_eval_loader, quantumModel).numpy()
-            df_test[ystar_col] = predict(test_eval_loader, quantumModel).numpy()
-
-            train_rmse = math.sqrt(
-                mean_squared_error(df_train["Close"], df_train["Model Forecast"])
-            )
-            test_rmse = math.sqrt(
-                mean_squared_error(df_test["Close"], df_test["Model Forecast"])
-            )
-            print(f"Train RMSE: {train_rmse}")
-            print(f"Test RMSE: {test_rmse}")
-
-            # Calculate the accuracy of the model
-            def accuracy(y, y_star):
-                return np.mean(np.abs(y - y_star) < 0.1)
-
-            train_accuracy = accuracy(df_train["Close"], df_train["Model Forecast"])
-            test_accuracy = accuracy(df_test["Close"], df_test["Model Forecast"])
-            print(f"Train accuracy: {train_accuracy}")
-            print(f"Test accuracy: {test_accuracy}")
-
-            results += f"Qubits: {qubit}\n"
-            results += f"Train time: {end - start}\n"
-            results += f"Train RMSE: {train_rmse}\n"
-            results += f"Test RMSE: {test_rmse}\n"
-            results += f"Train accuracy: {train_accuracy}\n"
-            results += f"Test accuracy: {test_accuracy}\n"
-            results += "\n"
-
-            with open(f"results/result_qubits_{qubit}.txt", "w") as f:
-                f.write(results)
+    def forward(self, x):
+        batch_size = x.shape[0]
+        h0 = torch.zeros(self.num_layers, batch_size, self.hidden_units)
+        c0 = torch.zeros(self.num_layers, batch_size, self.hidden_units)
+        _, (hn, _) = self.lstm(x, (h0, c0))
+        out = self.linear(hn[0]).flatten()
+        return out
 
 
-if __name__ == "__main__":
-    main()
+# ==========================================
+# Quantum LSTM using Qiskit backend
+# ==========================================
+class QLSTM(nn.Module):
+    def __init__(
+        self,
+        input_size,
+        hidden_size,
+        n_qubits=4,
+        n_qlayers=1,
+        batch_first=True,
+        backend="aer",  # "aer" for simulator, "ibmq" for real hardware
+        ibmq_device="ibmq_qasm_simulator",  # change to e.g. "ibmq_belem"
+    ):
+        super().__init__()
+
+        # ---- Basic sizes ----
+        self.n_inputs = input_size
+        self.hidden_size = hidden_size
+        self.concat_size = self.n_inputs + self.hidden_size
+        self.n_qubits = n_qubits
+        self.n_qlayers = n_qlayers
+        self.backend = backend
+        self.batch_first = batch_first
+        self.ibmq_device = ibmq_device
+
+        # ---- Setup devices ----
+        wires = list(range(self.n_qubits))
+        if backend == "aer":
+            self.device_name = "qiskit.aer"
+            self.device_kwargs = {"wires": wires, "shots": None}
+            dev = AerDevice(**self.device_kwargs)
+        elif backend == "ibmq":
+            self.device_name = f"qiskit.ibmq ({ibmq_device})"
+            self.device_kwargs = {"wires": wires, "shots": 1024, "backend": ibmq_device}
+            dev = IBMQDevice(**self.device_kwargs)
+        else:
+            raise ValueError("Backend must be 'aer' or 'ibmq'.")
+
+        print(f"Using backend: {self.device_name} with {self.n_qubits} qubits")
+
+        # ---- Quantum layer setup ----
+        def q_circuit(inputs, weights):
+            qml.templates.AngleEmbedding(inputs, wires=wires, rotation="Y")
+            qml.templates.StronglyEntanglingLayers(weights, wires=wires)
+            return [qml.expval(qml.PauliZ(w)) for w in wires]
+
+        weight_shapes = {"weights": (self.n_qlayers, self.n_qubits, 3)}
+
+        # Create one QNode per LSTM gate
+        self.qnodes = {
+            name: qml.QNode(q_circuit, dev, interface="torch")
+            for name in ["forget", "input", "update", "output"]
+        }
+
+        # Convert QNodes into Torch layers
+        self.VQC = {
+            name: qml.qnn.TorchLayer(self.qnodes[name], weight_shapes)
+            for name in self.qnodes
+        }
+
+        # ---- Classical connection layers ----
+        self.clayer_in = nn.Linear(self.concat_size, self.n_qubits)
+        self.clayer_out = nn.Linear(self.n_qubits, self.hidden_size)
+
+    def forward(self, x, init_states=None):
+        if self.batch_first:
+            batch_size, seq_length, _ = x.size()
+        else:
+            seq_length, batch_size, _ = x.size()
+
+        if init_states is None:
+            h_t = torch.zeros(batch_size, self.hidden_size)
+            c_t = torch.zeros(batch_size, self.hidden_size)
+        else:
+            h_t, c_t = init_states
+            if h_t.dim() == 3:
+                h_t = h_t[0]
+            if c_t.dim() == 3:
+                c_t = c_t[0]
+
+        hidden_seq = []
+
+        for t in range(seq_length):
+            x_t = x[:, t, :]
+            v_t = torch.cat((h_t, x_t), dim=1)
+            y_t = self.clayer_in(v_t)
+
+            f_t = torch.sigmoid(self.clayer_out(self.VQC["forget"](y_t)))
+            i_t = torch.sigmoid(self.clayer_out(self.VQC["input"](y_t)))
+            g_t = torch.tanh(self.clayer_out(self.VQC["update"](y_t)))
+            o_t = torch.sigmoid(self.clayer_out(self.VQC["output"](y_t)))
+
+            c_t = f_t * c_t + i_t * g_t
+            h_t = o_t * torch.tanh(c_t)
+            hidden_seq.append(h_t.unsqueeze(1))
+
+        hidden_seq = torch.cat(hidden_seq, dim=1)
+        return hidden_seq, (h_t.unsqueeze(0), c_t.unsqueeze(0))
+
+
+# ==========================================
+# Wrapper regression model using QLSTM
+# ==========================================
+class QShallowRegressionLSTM(nn.Module):
+    def __init__(self, num_sensors, hidden_units, n_qubits=4, n_qlayers=1, backend="aer", ibmq_device="ibmq_qasm_simulator"):
+        super().__init__()
+        self.num_layers = 1
+        self.hidden_units = hidden_units
+
+        self.lstm = QLSTM(
+            input_size=num_sensors,
+            hidden_size=hidden_units,
+            batch_first=True,
+            n_qubits=n_qubits,
+            n_qlayers=n_qlayers,
+            backend=backend,
+            ibmq_device=ibmq_device,
+        )
+        self.linear = nn.Linear(hidden_units, 1)
+
+    def forward(self, x):
+        batch_size = x.shape[0]
+        h0 = torch.zeros(self.num_layers, batch_size, self.hidden_units)
+        c0 = torch.zeros(self.num_layers, batch_size, self.hidden_units)
+        _, (hn, _) = self.lstm(x, (h0, c0))
+        out = self.linear(hn[0]).flatten()
+        return out
