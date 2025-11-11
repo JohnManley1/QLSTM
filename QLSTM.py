@@ -1,10 +1,11 @@
-# QLSTM.py
 import torch
 from torch import nn
+from torch.utils.data import Dataset
 import pennylane as qml
 
 
-class SequenceDataset(torch.utils.data.Dataset):
+
+class SequenceDataset(Dataset):
     def __init__(self, dataframe, target, features, sequence_length=5):
         self.features = features
         self.target = target
@@ -27,13 +28,11 @@ class SequenceDataset(torch.utils.data.Dataset):
         return x, self.y[i]
 
 
-# ----------------------------
-# Classical LSTM (clean)
-# ----------------------------
+# Classical LSTM
 class ShallowRegressionLSTM(nn.Module):
     def __init__(self, num_sensors, hidden_units, num_layers=1):
         super().__init__()
-        self.num_sensors = num_sensors
+        self.num_sensors = num_sensors  # this is the number of features
         self.hidden_units = hidden_units
         self.num_layers = num_layers
 
@@ -43,20 +42,27 @@ class ShallowRegressionLSTM(nn.Module):
             batch_first=True,
             num_layers=self.num_layers,
         )
+
         self.linear = nn.Linear(in_features=self.hidden_units, out_features=1)
 
     def forward(self, x):
         batch_size = x.shape[0]
-        h0 = torch.zeros(self.num_layers, batch_size, self.hidden_units).requires_grad_()
-        c0 = torch.zeros(self.num_layers, batch_size, self.hidden_units).requires_grad_()
+        h0 = torch.zeros(
+            self.num_layers, batch_size, self.hidden_units
+        ).requires_grad_()
+        c0 = torch.zeros(
+            self.num_layers, batch_size, self.hidden_units
+        ).requires_grad_()
+
         _, (hn, _) = self.lstm(x, (h0, c0))
-        out = self.linear(hn[0]).flatten()
+        out = self.linear(
+            hn[0]
+        ).flatten()  # First dim of Hn is num_layers, which is set to 1 above.
+
         return out
 
 
-# ----------------------------
-# Quantum LSTM (corrected)
-# ----------------------------
+# Quantum LSTM
 class QLSTM(nn.Module):
     def __init__(
         self,
@@ -64,183 +70,207 @@ class QLSTM(nn.Module):
         hidden_size,
         n_qubits=4,
         n_qlayers=1,
-        n_vrotations=3,  # kept for compatibility; template uses 3 rotations per wire internally
+        n_vrotations=3, # 6 when using 2 rotation layers
         batch_first=True,
         return_sequences=False,
         return_state=False,
-        backend="ionq.simulator",  # change to "ionq.simulator" or "ionq.qpu" to use IonQ (requires pennylane-ionq)
     ):
-        """
-        QLSTM: quantum LSTM cell using PennyLane TorchLayer wrappers.
-
-        - Defaults to 'default.qubit' local simulator.
-        - To use IonQ: set backend="ionq.simulator" or "ionq.qpu", install pennylane-ionq
-          and set environment variable IONQ_API_KEY.
-        """
         super(QLSTM, self).__init__()
-
-        # basic sizes
         self.n_inputs = input_size
         self.hidden_size = hidden_size
-        # concat_size must be defined before any layer that uses it:
         self.concat_size = self.n_inputs + self.hidden_size
-
-        # quantum layer params
         self.n_qubits = n_qubits
         self.n_qlayers = n_qlayers
         self.n_vrotations = n_vrotations
-        self.backend = backend
 
-        # other flags
         self.batch_first = batch_first
         self.return_sequences = return_sequences
         self.return_state = return_state
 
-        # ----- Devices and wires -----
-        # PennyLane expects wires as an integer or a list of integers for most backends.
-        wires = list(range(self.n_qubits))
-        # create one device per gate (matches original layout)
-        # Note: for local testing use "default.qubit"; to use IonQ replace with "ionq.qpu" or "ionq.simulator"
-        self.dev_forget = qml.device(self.backend, wires=wires)
-        self.dev_input = qml.device(self.backend, wires=wires)
-        self.dev_update = qml.device(self.backend, wires=wires)
-        self.dev_output = qml.device(self.backend, wires=wires)
+        self.wires_forget = list(range(self.n_qubits))
+        self.wires_input = list(range(self.n_qubits))
+        self.wires_update = list(range(self.n_qubits))
+        self.wires_output = list(range(self.n_qubits))
 
-        # store wire lists for use inside circuits
-        self.wires_forget = wires
-        self.wires_input = wires
-        self.wires_update = wires
-        self.wires_output = wires
+        use_ionq = True
+        if use_ionq:
+            api_key = "k21OFq6V4kL7K9uY0G3ArojITF1IgMvx"
+            # Running on real IonQ QPU (e.g. forte-1)
+            self.dev_forget = qml.device("ionq.qpu", backend="forte-1", wires=n_qubits, api_key=api_key)
+            self.dev_input = qml.device("ionq.qpu", backend="forte-1", wires=n_qubits, api_key=api_key)
+            self.dev_update = qml.device("ionq.qpu", backend="forte-1", wires=n_qubits, api_key=api_key)
+            self.dev_output = qml.device("ionq.qpu", backend="forte-1", wires=n_qubits, api_key=api_key)
+        else:
+            # Local simulation mode
+            self.dev_forget = qml.device("default.qubit", wires=n_qubits)
+            self.dev_input = qml.device("default.qubit", wires=n_qubits)
+            self.dev_update = qml.device("default.qubit", wires=n_qubits)
+            self.dev_output = qml.device("default.qubit", wires=n_qubits)
 
-        # -------------------------
-        # Quantum circuit templates
-        # We'll use AngleEmbedding + StronglyEntanglingLayers (stable & supported)
-        # The TorchLayer expects qnode(inputs, weights)
-        # -------------------------
+        #self.dev_forget = qml.device(self.backend, wires=self.wires_forget)
+        #self.dev_input = qml.device(self.backend, wires=self.wires_input)
+        #self.dev_update = qml.device(self.backend, wires=self.wires_update)
+        #self.dev_output = qml.device(self.backend, wires=self.wires_output)
 
-        # weight shape for StronglyEntanglingLayers is (n_layers, n_qubits, 3)
-        weight_shapes = {"weights": (self.n_qlayers, self.n_qubits, 3)}
-        print(
-            f"weight_shapes = (n_qlayers, n_qubits, 3) = ({self.n_qlayers}, {self.n_qubits}, 3)"
+        # self.dev_forget = qml.device(self.backend, wires=self.n_qubits)
+        # self.dev_input = qml.device(self.backend, wires=self.n_qubits)
+        # self.dev_update = qml.device(self.backend, wires=self.n_qubits)
+        # self.dev_output = qml.device(self.backend, wires=self.n_qubits)
+
+        def ansatz(params, wires_type):
+            # First CNOT entangling layer
+            for i in range(1, 3):
+                for j in range(self.n_qubits):
+                    target = (j + i) % self.n_qubits
+                    qml.CNOT(wires=[wires_type[j], wires_type[target]])
+
+            # First RX,RY,RZ rotation layer
+            for i in range(self.n_qubits):
+                qml.RX(params[0][i], wires=wires_type[i])
+                qml.RY(params[1][i], wires=wires_type[i])
+                qml.RZ(params[2][i], wires=wires_type[i])
+
+        def VQC(features, weights, wires_type):
+            # Preproccess input data to encode the initial state.
+            qml.templates.AngleEmbedding(features, wires=wires_type)
+            ry_params = [torch.arctan(feature) for feature in features][0]
+            rz_params = [torch.arctan(feature**2) for feature in features][0]
+            for i in range(self.n_qubits):
+                qml.Hadamard(wires=wires_type[i])
+                qml.RY(ry_params[i], wires=wires_type[i])
+                qml.RZ(rz_params[i], wires=wires_type[i])
+
+            # Variational block.
+            qml.layer(ansatz, self.n_qlayers, weights, wires_type=wires_type)
+
+        def _circuit_forget(inputs, weights):
+            VQC(inputs, weights, self.wires_forget)
+            return [qml.expval(qml.PauliZ(wires=i)) for i in self.wires_forget]
+
+        self.qlayer_forget = qml.QNode(
+            _circuit_forget, self.dev_forget, interface="torch"
         )
 
-        # define qnode circuits (function-style)
-        def _circuit_forget(inputs, weights):
-            # inputs: shape (n_qubits,) or length-n_qubits tensor
-            # weights: shape (n_qlayers, n_qubits, 3)
-            qml.templates.AngleEmbedding(inputs, wires=self.wires_forget, rotation="Y")
-            qml.templates.StronglyEntanglingLayers(weights, wires=self.wires_forget)
-            return [qml.expval(qml.PauliZ(w)) for w in self.wires_forget]
-
         def _circuit_input(inputs, weights):
-            qml.templates.AngleEmbedding(inputs, wires=self.wires_input, rotation="Y")
-            qml.templates.StronglyEntanglingLayers(weights, wires=self.wires_input)
-            return [qml.expval(qml.PauliZ(w)) for w in self.wires_input]
+            VQC(inputs, weights, self.wires_input)
+            return [qml.expval(qml.PauliZ(wires=i)) for i in self.wires_input]
+
+        self.qlayer_input = qml.QNode(_circuit_input, self.dev_input, interface="torch")
 
         def _circuit_update(inputs, weights):
-            qml.templates.AngleEmbedding(inputs, wires=self.wires_update, rotation="Y")
-            qml.templates.StronglyEntanglingLayers(weights, wires=self.wires_update)
-            return [qml.expval(qml.PauliZ(w)) for w in self.wires_update]
+            VQC(inputs, weights, self.wires_update)
+            return [qml.expval(qml.PauliZ(wires=i)) for i in self.wires_update]
+
+        self.qlayer_update = qml.QNode(
+            _circuit_update, self.dev_update, interface="torch"
+        )
 
         def _circuit_output(inputs, weights):
-            qml.templates.AngleEmbedding(inputs, wires=self.wires_output, rotation="Y")
-            qml.templates.StronglyEntanglingLayers(weights, wires=self.wires_output)
-            return [qml.expval(qml.PauliZ(w)) for w in self.wires_output]
+            VQC(inputs, weights, self.wires_output)
+            return [qml.expval(qml.PauliZ(wires=i)) for i in self.wires_output]
 
-        # Wrap qnodes with QNode objects
-        self.qlayer_forget = qml.QNode(_circuit_forget, self.dev_forget, interface="torch")
-        self.qlayer_input = qml.QNode(_circuit_input, self.dev_input, interface="torch")
-        self.qlayer_update = qml.QNode(_circuit_update, self.dev_update, interface="torch")
-        self.qlayer_output = qml.QNode(_circuit_output, self.dev_output, interface="torch")
+        self.qlayer_output = qml.QNode(
+            _circuit_output, self.dev_output, interface="torch"
+        )
 
-        # TorchLayer wrappers translate qnodes -> torch.nn.Module layers
+        weight_shapes = {"weights": (self.n_qlayers, self.n_vrotations, self.n_qubits)}
+        print(
+            f"weight_shapes = (n_qlayers, n_vrotations, n_qubits) = ({self.n_qlayers}, {self.n_vrotations}, {self.n_qubits})"
+        )
+
+        self.clayer_in = torch.nn.Linear(self.concat_size, self.n_qubits)
         self.VQC = {
             "forget": qml.qnn.TorchLayer(self.qlayer_forget, weight_shapes),
             "input": qml.qnn.TorchLayer(self.qlayer_input, weight_shapes),
             "update": qml.qnn.TorchLayer(self.qlayer_update, weight_shapes),
             "output": qml.qnn.TorchLayer(self.qlayer_output, weight_shapes),
         }
-
-        # classical interface around the quantum layers
-        # maps concatenated (hidden+input) -> n_qubits (so it fits the AngleEmbedding)
-        self.clayer_in = torch.nn.Linear(self.concat_size, self.n_qubits)
-        # after VQC returns expectation values per qubit, map back to hidden_size
         self.clayer_out = torch.nn.Linear(self.n_qubits, self.hidden_size)
+        # self.clayer_out = [torch.nn.Linear(n_qubits, self.hidden_size) for _ in range(4)]
 
-    def forward(self, x, init_states=None):
-        """
-        x: (batch_size, seq_length, feature_size) if batch_first True
-        returns: hidden_seq (batch_size, seq_length, hidden_size), (h_t, c_t)
-        """
-        if self.batch_first:
-            batch_size, seq_length, features_size = x.size()
-        else:
-            seq_length, batch_size, features_size = x.size()
 
-        # initial states
-        if init_states is None:
-            h_t = torch.zeros(batch_size, self.hidden_size)
-            c_t = torch.zeros(batch_size, self.hidden_size)
+    # defines how the input flows through the QLSTM
+    def forward(self, x, init_states=None): # input tensor, initial hidden and cell states
+        """
+        x.shape is (batch_size, seq_length, feature_size)
+        recurrent_activation -> sigmoid
+        activation -> tanh
+        """
+        # handles unpacking of the tensor depending on how the model set it up
+        if self.batch_first is True:
+            batch_size, seq_length, features_size = x.size() # number of sequences, number of data points, dimension of data point
         else:
+            seq_length, batch_size, features_size = x.size() # sequence is like a certain time series of a stock
+
+        hidden_seq = [] # used to hold the hidden state which is like the memory storage
+        if init_states is None: # handles if inital state is given or needs to be extracted from a RNN
+            h_t = torch.zeros(batch_size, self.hidden_size)  # hidden state (output)
+            c_t = torch.zeros(batch_size, self.hidden_size)  # cell state
+        else:
+            # for now we ignore the fact that in PyTorch you can stack multiple RNNs
+            # so we take only the first elements of the init_states tuple init_states[0][0], init_states[1][0]
             h_t, c_t = init_states
-            # If user passed full LSTM-style stacked states, take first layer
-            if h_t.dim() == 3:
-                h_t = h_t[0]
-            if c_t.dim() == 3:
-                c_t = c_t[0]
+            h_t = h_t[0] # hidden state , overall memory
+            c_t = c_t[0] # cell state , selective memory for important data only
 
-        hidden_seq = []
+        for t in range(seq_length): # go through each time step and stock data point
+            # get features from the t-th element in seq, for all entries in the batch
+            x_t = x[:, t, :] # get input at time=t for whole batch
 
-        for t in range(seq_length):
-            x_t = x[:, t, :]  # (batch, features)
-            v_t = torch.cat((h_t, x_t), dim=1)  # (batch, concat_size)
+            # Concatenate input and hidden state
+            v_t = torch.cat((h_t, x_t), dim=1) # combo hidden state and input data into digestible vector for quantum circuit
 
-            # map into quantum input shape
-            y_t = self.clayer_in(v_t)  # (batch, n_qubits)
+            # match qubit dimension
+            y_t = self.clayer_in(v_t) # maps the combo input into the correct shape for the quantum circuit
+            # data is fed into forget gate first
+            f_t = torch.sigmoid( # data goes through quantum circuit then classical layer then a sigmoid activation
+                self.clayer_out(self.VQC["forget"](y_t))
+            )  # forget block
+            # each gate puts data into quantum circuit, classical layer, activation function
+            i_t = torch.sigmoid(self.clayer_out(self.VQC["input"](y_t)))  # input block
+            g_t = torch.tanh(self.clayer_out(self.VQC["update"](y_t)))  # update block
+            o_t = torch.sigmoid(
+                self.clayer_out(self.VQC["output"](y_t))
+            )  # output block
 
-            # The TorchLayer expects input tensors shaped (batch, n_qubits)
-            # Each VQC[...] returns (batch, n_qubits) (since qnode returns n_qubits expvals)
-            # We then pass through a classical layer and activations to produce standard LSTM gates.
+            c_t = (f_t * c_t) + (i_t * g_t) # update cell state, remember important forget less important
+            h_t = o_t * torch.tanh(c_t) # update hidden state using new cell state and output gate
 
-            f_t = torch.sigmoid(self.clayer_out(self.VQC["forget"](y_t)))
-            i_t = torch.sigmoid(self.clayer_out(self.VQC["input"](y_t)))
-            g_t = torch.tanh(self.clayer_out(self.VQC["update"](y_t)))
-            o_t = torch.sigmoid(self.clayer_out(self.VQC["output"](y_t)))
-
-            # update cell & hidden
-            c_t = (f_t * c_t) + (i_t * g_t)
-            h_t = o_t * torch.tanh(c_t)
-
-            hidden_seq.append(h_t.unsqueeze(1))  # (batch, 1, hidden_size)
-
-        hidden_seq = torch.cat(hidden_seq, dim=1)  # (batch, seq_length, hidden_size)
-        return hidden_seq, (h_t.unsqueeze(0), c_t.unsqueeze(0))
+            hidden_seq.append(h_t.unsqueeze(0)) # add a time demension to hidden state to be stored
+        hidden_seq = torch.cat(hidden_seq, dim=0) # stack up all the hidden state history
+        hidden_seq = hidden_seq.transpose(0, 1).contiguous() # shape up the sequence
+        return hidden_seq, (h_t, c_t) # return hidden history and current hidden and cell states
 
 
-# ----------------------------
-# Wrapper regression model that uses QLSTM
-# ----------------------------
 class QShallowRegressionLSTM(nn.Module):
-    def __init__(self, num_sensors, hidden_units, n_qubits=4, n_qlayers=1, backend="default.qubit"):
+    def __init__(self, num_sensors, hidden_units, n_qubits=0, n_qlayers=1):
         super().__init__()
-        self.num_sensors = num_sensors
-        self.hidden_units = hidden_units
-        self.num_layers = 1
+        self.num_sensors = num_sensors  # this is the number of features, dimension of data point
+        self.hidden_units = hidden_units # dimension of hidden state
+        self.num_layers = 1 # only uses one LSTM layer
 
-        self.lstm = QLSTM(
+        self.lstm = QLSTM( # creates a custom QLSTM
             input_size=num_sensors,
             hidden_size=hidden_units,
-            batch_first=True,
-            n_qubits=n_qubits,
-            n_qlayers=n_qlayers,
-            backend=backend,
+            batch_first=True, # info on input shape
+            n_qubits=n_qubits, # number of qubits
+            n_qlayers=n_qlayers, # number of quantum layers
         )
+        # final regression layer, takes final hidden and gives scalar, the stock prediction
         self.linear = nn.Linear(in_features=self.hidden_units, out_features=1)
 
     def forward(self, x):
-        batch_size = x.shape[0]
-        h0 = torch.zeros(self.num_layers, batch_size, self.hidden_units).requires_grad_()
-        c0 = torch.zeros(self.num_layers, batch_size, self.hidden_units).requires_grad_()
-        _, (hn, _) = self.lstm(x, (h0, c0))
-        out = self.linear(hn[0]).flatten()
-        return out
+        batch_size = x.shape[0] # store batch size
+        h0 = torch.zeros( # intialize hidden to zeros in correct shape
+            self.num_layers, batch_size, self.hidden_units
+        ).requires_grad_() # set to track gradients for learning
+        c0 = torch.zeros( # intialize cell to zeros in correct shape
+            self.num_layers, batch_size, self.hidden_units
+        ).requires_grad_() # set to track gradients for learning
+        # hn is the final hidden state
+        _, (hn, _) = self.lstm(x, (h0, c0)) # passes in batch and initial hidden and cell states to LSTM
+        out = self.linear( # uses linear layer to reduce hn to a vector of predictions for each sequence
+            hn
+        ).flatten()  # First dim of Hn is num_layers, which is set to 1 above.
+
+        return out # returns the prediction vector
